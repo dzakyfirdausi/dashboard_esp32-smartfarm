@@ -120,8 +120,8 @@ function fetchLiveStatus(force = false) {
       isPumpOn = false;
       const boxPompa = document.getElementById('boxPompa');
       if (boxPompa) boxPompa.className = 'status-box';
-      setText('statusPompa', 'OFF / STANDBY');
-      setText('statusMode', 'Otomatis');
+      setText('statusPompa', '--');
+      setText('statusMode', '--');
       const spray = document.getElementById('semprotanAir');
       if (spray) spray.classList.remove('on');
       syncControlButtons();
