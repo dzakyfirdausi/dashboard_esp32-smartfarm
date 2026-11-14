@@ -3,6 +3,7 @@
 // =====================================================================
 let isAuto = true;
 let isPumpOn = false;
+let isConnected = false;
 let batasMin = 30;
 let batasMax = 50;
 let kelembapanTerakhir = null;
@@ -118,14 +119,17 @@ function fetchLiveStatus(force = false) {
       sudahSinkronPresetKeEsp = false;
       isAuto = true;
       isPumpOn = false;
+      const boxTanah = document.getElementById('boxTanah');
+      if (boxTanah) boxTanah.className = 'status-box';
+      setText('statusTanah', '--');
       const boxPompa = document.getElementById('boxPompa');
       if (boxPompa) boxPompa.className = 'status-box';
       setText('statusPompa', '--');
       setText('statusMode', '--');
       const spray = document.getElementById('semprotanAir');
       if (spray) spray.classList.remove('on');
-      syncControlButtons();
       setConnectionStatus(false);
+      syncControlButtons();
     })
     .finally(() => {
       isFetchingLive = false;
@@ -608,13 +612,14 @@ function syncControlButtons() {
   btnManual.classList.toggle('active', !isAuto);
   btnAuto.setAttribute('aria-pressed', String(isAuto));
   btnManual.setAttribute('aria-pressed', String(!isAuto));
+  btnManual.disabled = !isConnected;
 
   const htmlAuto = `${isAuto ? ICONS.check : ICONS.auto}<span>Otomatis</span>`;
   const htmlManual = `${!isAuto ? ICONS.check : ICONS.sliders}<span>Manual</span>`;
   if (btnAuto.innerHTML !== htmlAuto) btnAuto.innerHTML = htmlAuto;
   if (btnManual.innerHTML !== htmlManual) btnManual.innerHTML = htmlManual;
 
-  if (isAuto) {
+  if (!isConnected || isAuto) {
     btnPompa.disabled = true;
     btnPompa.classList.remove('pump-active');
     const htmlLocked = `${ICONS.lock}<span>Pompa Terkunci (Mode Otomatis)</span>`;
@@ -653,12 +658,20 @@ function warnaKelembapan(k) {
   return '#0284c7';
 }
 
-function setConnectionStatus(isConnected) {
+function setConnectionStatus(status) {
+  isConnected = Boolean(status);
   const badge = document.getElementById('statusKoneksi');
   const text = document.getElementById('teksKoneksi');
-  if (!badge || !text) return;
-  badge.className = 'pill connection-badge ' + (isConnected ? 'connected' : 'disconnected');
-  text.textContent = isConnected ? 'TERHUBUNG' : 'TERPUTUS';
+  if (badge && text) {
+    badge.className = 'pill connection-badge ' + (isConnected ? 'connected' : 'disconnected');
+    text.textContent = isConnected ? 'TERHUBUNG' : 'TERPUTUS';
+  }
+  setText(
+    'teksBantuanKontrol',
+    isConnected
+      ? 'Mode Otomatis menjaga kelembapan sesuai batas profil; pilih Manual untuk kendali pompa langsung.'
+      : 'Hubungkan ke Wi-Fi ESP32 (192.168.4.1) untuk mengaktifkan mode Manual & sakelar pompa.'
+  );
 }
 
 function setCsvDownloadState(tersedia) {
@@ -733,6 +746,7 @@ document.addEventListener('DOMContentLoaded', () => {
   updateClock();
   sinkronkanPresetDariDropdown();
   terapkanKelembapanDanBatas(null);
+  syncControlButtons();
   setCsvDownloadState(false);
   drawChart(historyPoints);
   fetchLiveStatus();
