@@ -1163,6 +1163,17 @@ select#presetTanaman:focus {
   color: var(--primary);
   flex-shrink: 0;
 }
+.chip-btn.is-loading {
+  opacity: 0.8;
+  pointer-events: none;
+}
+.chip-btn.is-loading svg {
+  animation: spinRefresh 0.65s linear infinite;
+}
+@keyframes spinRefresh {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 
 .chart-stats {
   display: grid;
@@ -1212,32 +1223,29 @@ select#presetTanaman:focus {
   color: var(--text-muted);
 }
 
-/* Horizontal scrollable chart container for long 5-min logs */
+/* Responsive chart container (fits mobile viewport without horizontal scroll) */
 .chart-container {
   flex: 1;
   width: 100%;
   max-width: 100%;
   min-width: 0;
   min-height: 270px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior-x: contain;
-  scrollbar-width: thin;
-  scrollbar-color: #b8d4c3 transparent;
+  overflow: hidden;
+  touch-action: pan-y;
   border-radius: var(--radius-sm);
-}
-.chart-container::-webkit-scrollbar {
-  height: 6px;
-}
-.chart-container::-webkit-scrollbar-thumb {
-  background: #b8d4c3;
-  border-radius: 99px;
 }
 .chart-inner {
   position: relative;
+  width: 100%;
+  max-width: 100%;
   height: 270px;
-  min-width: 100%;
+  overflow: hidden;
+}
+#grafikKelembapan {
+  display: block;
+  width: 100% !important;
+  max-width: 100% !important;
+  touch-action: pan-y;
 }
 
 /* ================= REDUCED MOTION ================= */

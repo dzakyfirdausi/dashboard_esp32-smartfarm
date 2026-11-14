@@ -5,12 +5,19 @@ let isAuto = true;
 let isPumpOn = false;
 let batasMin = 30;
 let batasMax = 50;
+let kelembapanTerakhir = null;
+let presetDiubahUser = false;
+let sudahSinkronPresetKeEsp = false;
 let chartInstance = null;
-let historyPoints = [];   // [{x: menit, y: kelembapan}]
+let historyPoints = [];   // [{x: menit, y: kelembapan, label: "HH:mm"}]
+let menitTerakhirTercatat = null; // Waktu pencatatan terbaru (menit sejak 00:00)
+let jumlahBarisCsvTerakhir = null;
+let csvTextTerakhir = null;
 let isFetchingLive = false;
 let isFetchingCsv = false;
 
-const STEP_DASAR = 5;     // Sumbu waktu grafik selalu kelipatan 5 menit (0, 5, 10, 15, ...)
+const STEP_DASAR = 5;           // Interval pencatatan CSV tiap 5 menit
+const MAKS_POIN_GRAFIK = 7;     // Jendela waktu bergulir (rolling window) agar pas di layar mobile tanpa scroll horizontal
 const JUMLAH_BAR_MEMORI = 26;
 
 const ICONS = {
@@ -34,7 +41,7 @@ const ICONS = {
 function fetchLiveStatus(force = false) {
   if (!force && (isFetchingLive || isFetchingCsv)) return;
   isFetchingLive = true;
-  fetch('/api/live')
+  fetch('/api/live', { cache: 'no-store' })
     .then(response => {
       if (!response.ok) throw new Error('Respon jaringan bermasalah');
       return response.json();
@@ -45,45 +52,28 @@ function fetchLiveStatus(force = false) {
       isAuto = Boolean(data.auto);
       isPumpOn = Boolean(data.pompa);
       const kelembapan = clamp(Math.round(Number(data.kelembapan) || 0), 0, 100);
-      const minBaru = Number(data.min) || 30;
-      const maxBaru = Number(data.max) || 50;
-      const batasBerubah = minBaru !== batasMin || maxBaru !== batasMax;
-      batasMin = minBaru;
-      batasMax = maxBaru;
+      kelembapanTerakhir = kelembapan;
 
-      // A. Angka, progress bar, & gauge kelembapan
-      setText('valKelembapan', kelembapan);
-      setText('valKelembapanMini', kelembapan);
-      const warna = warnaKelembapan(kelembapan);
-      const barEl = document.getElementById('barKelembapan');
-      if (barEl) {
-        barEl.style.width = kelembapan + '%';
-        barEl.style.backgroundColor = warna;
-        const track = barEl.parentElement;
-        if (track) track.setAttribute('aria-valuenow', String(kelembapan));
-      }
-      updateGauge(kelembapan, warna);
-
-      // B. Kondisi tanah berdasarkan ambang hysteresis aktif
-      const boxTanah = document.getElementById('boxTanah');
-      let kondisi;
-      if (kelembapan < batasMin) {
-        kondisi = 'kering';
-        setText('statusTanah', 'TANAH KERING');
-      } else if (kelembapan >= batasMax) {
-        kondisi = 'lembap';
-        setText('statusTanah', 'TANAH LEMBAP');
-      } else {
-        kondisi = 'normal';
-        setText('statusTanah', 'IDEAL / NORMAL');
-      }
-      if (boxTanah) {
-        boxTanah.className = 'status-box ' + kondisi;
+      let batasBerubah = false;
+      if (data.min !== undefined && data.max !== undefined) {
+        const minBaru = Number(data.min) || 30;
+        const maxBaru = Number(data.max) || 50;
+        if (presetDiubahUser) {
+          if (minBaru === batasMin && maxBaru === batasMax) {
+            sudahSinkronPresetKeEsp = true;
+          } else if (!sudahSinkronPresetKeEsp) {
+            sudahSinkronPresetKeEsp = true;
+            fetch(`/api/preset?min=${batasMin}&max=${batasMax}`, { cache: 'no-store' }).catch(() => {});
+          }
+        } else {
+          batasBerubah = minBaru !== batasMin || maxBaru !== batasMax;
+          batasMin = minBaru;
+          batasMax = maxBaru;
+        }
       }
 
-      setText('infoBatas', `Batas: <${batasMin}% Kering · \u2265${batasMax}% Lembap`);
-      setText('infoMin', `< ${batasMin}%`);
-      setText('infoMax', `\u2265 ${batasMax}%`);
+      // A & B. Terapkan nilai kelembapan & batas ambang ke seluruh komponen UI
+      const kondisi = terapkanKelembapanDanBatas(kelembapan);
 
       // C. Status pompa & mode
       const boxPompa = document.getElementById('boxPompa');
@@ -125,6 +115,16 @@ function fetchLiveStatus(force = false) {
     })
     .catch(err => {
       console.warn('Gagal mengambil data /api/live:', err);
+      sudahSinkronPresetKeEsp = false;
+      isAuto = true;
+      isPumpOn = false;
+      const boxPompa = document.getElementById('boxPompa');
+      if (boxPompa) boxPompa.className = 'status-box';
+      setText('statusPompa', 'OFF / STANDBY');
+      setText('statusMode', 'Otomatis');
+      const spray = document.getElementById('semprotanAir');
+      if (spray) spray.classList.remove('on');
+      syncControlButtons();
       setConnectionStatus(false);
     })
     .finally(() => {
@@ -138,9 +138,9 @@ function fetchLiveStatus(force = false) {
  */
 function toggleOperationMode(modeValue) {
   const targetMode = modeValue ? 1 : 0;
-  fetch(`/api/control?auto=${targetMode}`)
+  fetch(`/api/control?auto=${targetMode}`, { cache: 'no-store' })
     .then(res => { if (res.ok) fetchLiveStatus(true); })
-    .catch(err => console.error('Gagal mengubah mode:', err));
+    .catch(err => console.error('Gagal mengubah mode operasi:', err));
 }
 
 /**
@@ -150,100 +150,216 @@ function toggleOperationMode(modeValue) {
 function toggleManualPump(pumpState) {
   if (isAuto) return;
   const targetPump = (pumpState !== undefined) ? pumpState : (isPumpOn ? 0 : 1);
-  fetch(`/api/control?pump=${targetPump}`)
+  fetch(`/api/control?pump=${targetPump}`, { cache: 'no-store' })
     .then(res => { if (res.ok) fetchLiveStatus(true); })
     .catch(err => console.error('Gagal mengontrol pompa manual:', err));
 }
 
 /**
- * Mengirim ambang batas baru (min & max) ke ESP32
+ * Memperbarui tampilan batas kering/lembap, status tanah, dan warna gauge
+ */
+function terapkanKelembapanDanBatas(kelembapan) {
+  setText('infoBatas', `Batas: <${batasMin}% Kering · \u2265${batasMax}% Lembap`);
+  setText('infoMin', `< ${batasMin}%`);
+  setText('infoMax', `\u2265 ${batasMax}%`);
+
+  if (kelembapan === null || kelembapan === undefined) return 'normal';
+
+  setText('valKelembapan', kelembapan);
+  setText('valKelembapanMini', kelembapan);
+  const warna = warnaKelembapan(kelembapan);
+  const barEl = document.getElementById('barKelembapan');
+  if (barEl) {
+    barEl.style.width = kelembapan + '%';
+    barEl.style.backgroundColor = warna;
+    const track = barEl.parentElement;
+    if (track) track.setAttribute('aria-valuenow', String(kelembapan));
+  }
+  updateGauge(kelembapan, warna);
+
+  const boxTanah = document.getElementById('boxTanah');
+  let kondisi;
+  if (kelembapan < batasMin) {
+    kondisi = 'kering';
+    setText('statusTanah', 'TANAH KERING');
+  } else if (kelembapan >= batasMax) {
+    kondisi = 'lembap';
+    setText('statusTanah', 'TANAH LEMBAP');
+  } else {
+    kondisi = 'normal';
+    setText('statusTanah', 'IDEAL / NORMAL');
+  }
+  if (boxTanah) {
+    boxTanah.className = 'status-box ' + kondisi;
+  }
+  return kondisi;
+}
+
+/**
+ * Mengirim ambang batas baru (min & max) ke ESP32 dan langsung memperbarui garis grafik
  * Endpoint: GET /api/preset?min=30&max=50
  */
 function updateCropPreset(minVal, maxVal) {
   let min = minVal;
   let max = maxVal;
   if (min === undefined || max === undefined) {
-    const parts = document.getElementById('presetTanaman').value.split(',');
+    const selectEl = document.getElementById('presetTanaman');
+    if (!selectEl) return;
+    const parts = selectEl.value.split(',');
     min = parseInt(parts[0], 10);
     max = parseInt(parts[1], 10);
   }
-  fetch(`/api/preset?min=${min}&max=${max}`)
-    .then(res => { if (res.ok) fetchLiveStatus(true); })
-    .catch(err => console.error('Gagal memperbarui preset tanaman:', err));
+  if (isNaN(min) || isNaN(max)) return;
+
+  presetDiubahUser = true;
+  sudahSinkronPresetKeEsp = false;
+  batasMin = min;
+  batasMax = max;
+  try {
+    localStorage.setItem('presetTanaman', `${min},${max}`);
+  } catch (e) {}
+
+  // Langsung perbarui angka batas, status tanah, dan garis kuning/merah di grafik tanpa menunggu ESP32
+  const kondisi = terapkanKelembapanDanBatas(kelembapanTerakhir);
+  if (kelembapanTerakhir !== null) {
+    updateInsight(kelembapanTerakhir, kondisi);
+  }
+  drawChart(historyPoints);
+
+  fetch(`/api/preset?min=${min}&max=${max}`, { cache: 'no-store' })
+    .then(res => {
+      if (res.ok) {
+        sudahSinkronPresetKeEsp = true;
+        fetchLiveStatus(true);
+      }
+    })
+    .catch(err => console.warn('Preset diterapkan secara lokal (ESP32 belum merespons /api/preset):', err));
 }
 
 /**
  * Mengambil CSV dari LittleFS lalu merender grafik
  * Endpoint: GET /download-csv  (header: Waktu_Menit,Kelembapan)
  */
-function renderHistoryChart() {
+function renderHistoryChart(force = false, manual = false) {
   if (isFetchingCsv) return;
   isFetchingCsv = true; // Tunda polling /api/live selama ESP32 mengirim berkas CSV
-  fetch('/download-csv')
+
+  const btnRefresh = document.getElementById('btnMuatUlang');
+  if (manual) {
+    if (btnRefresh) btnRefresh.classList.add('is-loading');
+    setText('teksMuatUlang', 'Memuat...');
+    updateClock();
+  }
+
+  fetch('/download-csv', { cache: 'no-store' })
     .then(response => {
       if (!response.ok) throw new Error('Gagal memuat berkas CSV');
       return response.text();
     })
     .then(csvText => {
-      const lines = csvText.trim().split(/\r?\n/);
-      const points = [];
-      for (let i = 1; i < lines.length; i++) {
+      const csvNorm = csvText.trim();
+      if (!force && csvNorm === csvTextTerakhir && historyPoints.length > 0 && chartInstance) {
+        return;
+      }
+
+      const lines = csvNorm ? csvNorm.split(/\r?\n/) : [];
+      const rawPoints = [];
+      for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
         if (!line) continue;
-        const cols = line.split(',');
+        const cols = line.split(/[;,]/);
         if (cols.length < 2) continue;
         const y = parseFloat(cols[1]);
         if (isNaN(y)) continue;
-        let x = parseWaktu(cols[0]);
-        if (x === null) x = points.length * STEP_DASAR; // fallback: urutan log tiap 5 menit
-        points.push({ x, y });
+        const parsed = parseWaktuCsv(cols[0], rawPoints.length);
+        rawPoints.push({ x: parsed.menit, y, label: parsed.label });
       }
-      historyPoints = points;
-      setCsvDownloadState(points.length > 0);
-      updateHistoryStats(points);
-      drawChart(points);
+
+      if (rawPoints.length > 0) {
+        const menitSlotSekarang = dapatkanMenitSlotSekarang();
+        if (menitTerakhirTercatat === null || jumlahBarisCsvTerakhir === null || rawPoints.length < jumlahBarisCsvTerakhir) {
+          menitTerakhirTercatat = menitSlotSekarang;
+        } else if (rawPoints.length > jumlahBarisCsvTerakhir) {
+          const selisihBaris = rawPoints.length - jumlahBarisCsvTerakhir;
+          menitTerakhirTercatat = (menitTerakhirTercatat + selisihBaris * STEP_DASAR) % 1440;
+        } else if (csvTextTerakhir !== null && csvNorm !== csvTextTerakhir) {
+          menitTerakhirTercatat = (menitTerakhirTercatat + STEP_DASAR) % 1440;
+        }
+
+        jumlahBarisCsvTerakhir = rawPoints.length;
+        csvTextTerakhir = csvNorm;
+
+        const mulaiLabel = Math.max(0, rawPoints.length - MAKS_POIN_GRAFIK);
+        for (let i = mulaiLabel; i < rawPoints.length; i++) {
+          if (!rawPoints[i].label) {
+            const offsetMenit = (rawPoints.length - 1 - i) * STEP_DASAR;
+            rawPoints[i].label = formatJamMenit(menitTerakhirTercatat - offsetMenit);
+          }
+        }
+      } else {
+        menitTerakhirTercatat = null;
+        jumlahBarisCsvTerakhir = 0;
+        csvTextTerakhir = csvNorm;
+      }
+
+      historyPoints = rawPoints;
+      setCsvDownloadState(rawPoints.length > 0);
+      updateHistoryStats(rawPoints);
+      drawChart(rawPoints, manual);
     })
     .catch(err => {
       console.warn('Data CSV belum tersedia, menampilkan grafik kosong:', err);
       historyPoints = [];
+      menitTerakhirTercatat = null;
+      jumlahBarisCsvTerakhir = null;
+      csvTextTerakhir = null;
       setCsvDownloadState(false);
       updateHistoryStats([]);
-      drawChart([]);
+      drawChart([], manual);
     })
     .finally(() => {
       isFetchingCsv = false;
+      if (manual) {
+        fetchLiveStatus(true);
+        setTimeout(() => {
+          if (btnRefresh) btnRefresh.classList.remove('is-loading');
+          setText('teksMuatUlang', 'Muat Ulang');
+        }, 300);
+      }
     });
 }
 
 // =====================================================================
-// 3. GRAFIK (Chart.js) — sumbu waktu kelipatan 5 (0, 5, 10, 15, ...)
+// 3. GRAFIK (Chart.js) — Label Waktu Aktual "HH:mm" & Rolling Window
 // =====================================================================
 
-/** Ubah kolom waktu ("15", "15.0", atau "01:15") menjadi menit */
-function parseWaktu(raw) {
-  const s = String(raw).trim();
-  if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
-  const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
-  if (m) return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
-  return null;
+/** Mengambil waktu lokal saat ini yang dibulatkan ke kelipatan 5 menit (dalam menit sejak 00:00) */
+function dapatkanMenitSlotSekarang() {
+  const now = new Date();
+  const totalMenit = now.getHours() * 60 + now.getMinutes();
+  return Math.floor(totalMenit / STEP_DASAR) * STEP_DASAR;
 }
 
-/** Lebar minimum per label waktu (px) agar 0, 5, 10, ... tidak berdesakan */
-const PX_PER_LABEL = 32;
-let jumlahLabelTerakhir = 13;
+/** Format menit sejak tengah malam menjadi string "HH:mm" (contoh: "12:05") */
+function formatJamMenit(totalMenit) {
+  const m = ((Math.round(totalMenit) % 1440) + 1440) % 1440;
+  const jam = Math.floor(m / 60);
+  const menit = m % 60;
+  return String(jam).padStart(2, '0') + ':' + String(menit).padStart(2, '0');
+}
 
-/** Lebarkan area grafik bila label banyak (area bisa digeser horizontal) */
-function aturLebarGrafik(jumlahLabel) {
-  if (typeof jumlahLabel === 'number' && jumlahLabel > 0) {
-    jumlahLabelTerakhir = jumlahLabel;
+/** Parsing kolom waktu CSV ("5", "10.0", atau "12:05") */
+function parseWaktuCsv(raw, indexUrutan) {
+  const s = String(raw).trim();
+  const matchJam = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (matchJam) {
+    const total = parseInt(matchJam[1], 10) * 60 + parseInt(matchJam[2], 10);
+    return { menit: (indexUrutan + 1) * STEP_DASAR, label: formatJamMenit(total) };
   }
-  const container = document.querySelector('.chart-container');
-  const inner = document.getElementById('chartInner');
-  if (!container || !inner) return;
-  inner.style.width = '100%';
-  const lebarContainer = container.clientWidth || 0;
-  const butuh = Math.min(jumlahLabelTerakhir * PX_PER_LABEL + 60, 8000);
-  inner.style.width = butuh > lebarContainer ? butuh + 'px' : '100%';
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    return { menit: parseFloat(s), label: null };
+  }
+  return { menit: (indexUrutan + 1) * STEP_DASAR, label: null };
 }
 
 function movingAverage(points, window) {
@@ -251,41 +367,51 @@ function movingAverage(points, window) {
     const start = Math.max(0, i - window + 1);
     const slice = points.slice(start, i + 1);
     const avg = slice.reduce((a, b) => a + b.y, 0) / slice.length;
-    return { x: p.x, y: Math.round(avg * 10) / 10 };
+    return Math.round(avg * 10) / 10;
   });
 }
 
-function drawChart(points) {
+function drawChart(points, forceAnim = false) {
   const canvas = document.getElementById('grafikKelembapan');
   if (!canvas || typeof Chart === 'undefined') return;
 
   const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const isMobile = window.innerWidth <= 480;
 
-  // Sumbu X dimulai dari 0 dan berakhir di kelipatan 5 berikutnya (minimal s/d 60 menit)
-  let xMin = 0, xMax = 60;
-  if (points.length) {
-    xMin = Math.min(0, Math.floor(Math.min(...points.map(p => p.x)) / STEP_DASAR) * STEP_DASAR);
-    xMax = Math.max(60, Math.ceil(Math.max(...points.map(p => p.x)) / STEP_DASAR) * STEP_DASAR);
-    if (xMax <= xMin) xMax = xMin + STEP_DASAR;
+  // Hitung rata-rata bergerak dari ekor riwayat, lalu ambil jendela bergulir (rolling window) terbaru
+  const ekorPoin = points.slice(-(MAKS_POIN_GRAFIK + 4));
+  const semuaRataBergerak = movingAverage(ekorPoin, 5);
+  const poinTampil = ekorPoin.slice(-MAKS_POIN_GRAFIK);
+  const rataBergerakTampil = semuaRataBergerak.slice(-MAKS_POIN_GRAFIK);
+
+  let labels = [];
+  let barData = [];
+  let avgData = [];
+  let barColors = [];
+
+  if (poinTampil.length > 0) {
+    labels = poinTampil.map(p => p.label);
+    barData = poinTampil.map(p => p.y);
+    avgData = rataBergerakTampil;
+    barColors = poinTampil.map(p => (p.y < batasMin ? '#f87171' : '#15803d'));
+  } else {
+    // Saat CSV belum tersedia, tampilkan jendela waktu "HH:mm" default tiap 5 menit
+    const slotSekarang = dapatkanMenitSlotSekarang();
+    for (let i = MAKS_POIN_GRAFIK - 1; i >= 0; i--) {
+      labels.push(formatJamMenit(slotSekarang - i * STEP_DASAR));
+    }
   }
-  aturLebarGrafik((xMax - xMin) / STEP_DASAR + 1);
 
-  const jumlahTerbaru = 12; // 12 x 5 menit = 1 jam terakhir disorot hijau utama
-  const barColors = points.map((p, i) => {
-    if (p.y < batasMin) return '#f87171';
-    return i >= points.length - jumlahTerbaru ? '#15803d' : '#b7dec6';
-  });
-
-  const garisBatas = (nilai) => [{ x: xMin, y: nilai }, { x: xMax, y: nilai }];
+  const garisBatas = (nilai) => [{ x: 0, y: nilai }, { x: 1, y: nilai }];
 
   const datasets = [
     {
       type: 'line',
       label: 'Rata-rata bergerak',
-      data: movingAverage(points, 5),
+      data: avgData,
       borderColor: '#0f5328',
       borderWidth: 2.2,
-      pointRadius: 0,
+      pointRadius: poinTampil.length === 1 ? 4 : 0,
       pointHoverRadius: 4,
       tension: 0.4,
       order: 0
@@ -293,6 +419,7 @@ function drawChart(points) {
     {
       type: 'line',
       label: `Batas lembap (${batasMax}%)`,
+      xAxisID: 'xThreshold',
       data: garisBatas(batasMax),
       borderColor: '#d97706',
       borderDash: [6, 5],
@@ -303,6 +430,7 @@ function drawChart(points) {
     {
       type: 'line',
       label: `Batas kering (${batasMin}%)`,
+      xAxisID: 'xThreshold',
       data: garisBatas(batasMin),
       borderColor: '#dc2626',
       borderDash: [6, 5],
@@ -313,62 +441,68 @@ function drawChart(points) {
     {
       type: 'bar',
       label: 'Kelembapan Tanah (%)',
-      data: points,
+      data: barData,
       backgroundColor: barColors,
       hoverBackgroundColor: '#115e2d',
       borderRadius: 4,
       barPercentage: 0.68,
-      categoryPercentage: 0.96,
+      categoryPercentage: 0.86,
+      maxBarThickness: 38,
       order: 2
     }
   ];
 
   if (chartInstance) {
-    chartInstance.data.datasets = datasets;
-    chartInstance.options.scales.x.min = xMin;
-    chartInstance.options.scales.x.max = xMax;
-    chartInstance.options.animation.duration = prefersReducedMotion ? 0 : 400;
-    chartInstance.resize();
+    chartInstance.data.labels = labels;
+    datasets.forEach((ds, idx) => {
+      if (chartInstance.data.datasets[idx]) {
+        Object.assign(chartInstance.data.datasets[idx], ds);
+      } else {
+        chartInstance.data.datasets[idx] = ds;
+      }
+    });
+    chartInstance.options.scales.x.ticks.font.size = isMobile ? 10 : 11;
+    chartInstance.options.animation.duration = prefersReducedMotion ? 0 : 350;
+    if (forceAnim && !prefersReducedMotion && typeof chartInstance.reset === 'function') {
+      chartInstance.reset();
+    }
     chartInstance.update();
-    geserKeDataTerbaru();
     return;
   }
 
   chartInstance = new Chart(canvas, {
-    data: { datasets },
+    data: { labels, datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
       animation: { duration: prefersReducedMotion ? 0 : 450 },
-      interaction: { mode: 'nearest', axis: 'x', intersect: false },
+      interaction: { mode: 'index', axis: 'x', intersect: false },
       scales: {
         x: {
-          type: 'linear',
-          min: xMin,
-          max: xMax,
-          offset: false,
+          type: 'category',
+          offset: true,
           grid: { display: false },
           border: { color: '#d8e3dc' },
-          // Tick selalu tiap 5 menit: 0, 5, 10, 15, 20, ...
-          afterBuildTicks: (axis) => {
-            const start = Math.ceil(axis.min / STEP_DASAR) * STEP_DASAR;
-            const ticks = [];
-            for (let v = start; v <= axis.max + 1e-9; v += STEP_DASAR) ticks.push({ value: v });
-            axis.ticks = ticks;
-          },
           ticks: {
             autoSkip: false,
             maxRotation: 0,
+            minRotation: 0,
             color: '#43564b',
-            font: { size: 11, weight: '500' },
-            callback: (value) => String(Math.round(value))
+            font: { size: isMobile ? 10 : 11, weight: '500' }
           },
           title: {
             display: true,
-            text: 'Waktu Pencatatan (menit)',
+            text: 'Waktu Pencatatan (HH:mm)',
             color: '#43564b',
             font: { size: 11, weight: '600' }
           }
+        },
+        xThreshold: {
+          type: 'linear',
+          min: 0,
+          max: 1,
+          display: false,
+          offset: false
         },
         y: {
           min: 0,
@@ -393,20 +527,13 @@ function drawChart(points) {
           cornerRadius: 10,
           filter: (item) => item.datasetIndex === 0 || item.datasetIndex === 3,
           callbacks: {
-            title: (items) => items.length ? `Menit ke-${Math.round(items[0].parsed.x)}` : '',
+            title: (items) => items.length ? `Waktu: ${items[0].label}` : '',
             label: (item) => ` ${item.dataset.label}: ${item.parsed.y}%`
           }
         }
       }
     }
   });
-  geserKeDataTerbaru();
-}
-
-/** Bila grafik lebih lebar dari layar, otomatis geser ke data paling baru (kanan) */
-function geserKeDataTerbaru() {
-  const container = document.querySelector('.chart-container');
-  if (container) container.scrollLeft = container.scrollWidth;
 }
 
 function updateHistoryStats(points) {
@@ -415,11 +542,18 @@ function updateHistoryStats(points) {
     ['statMax', 'statMin', 'statAvg'].forEach(id => setText(id, '--'));
     return;
   }
-  const ys = points.map(p => p.y);
-  const max = Math.max(...ys);
-  const min = Math.min(...ys);
-  const avg = Math.round(ys.reduce((a, b) => a + b, 0) / ys.length);
-  setText('chartLast', ys[ys.length - 1]);
+  let max = -Infinity;
+  let min = Infinity;
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const val = points[i].y;
+    if (val > max) max = val;
+    if (val < min) min = val;
+    sum += val;
+  }
+  const avg = Math.round(sum / points.length);
+  const last = points[points.length - 1].y;
+  setText('chartLast', last);
   setText('chartMax', max);
   setText('chartMin', min);
   setText('chartAvg', avg);
@@ -548,7 +682,7 @@ function setCsvDownloadState(tersedia) {
 function updateClock() {
   const now = new Date();
   const hari = now.toLocaleDateString('id-ID', { weekday: 'short', day: 'numeric', month: 'short' });
-  const jam = now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+  const jam = formatJamMenit(now.getHours() * 60 + now.getMinutes());
   setText('jamSekarang', `${hari} · ${jam}`);
 }
 
@@ -560,17 +694,52 @@ function setText(id, value) {
 
 function clamp(v, lo, hi) { return Math.min(Math.max(v, lo), hi); }
 
+/**
+ * Membaca nilai awal dropdown #presetTanaman atau localStorage (agar pilihan profil tidak kembali ke Cabai saat refresh)
+ */
+function sinkronkanPresetDariDropdown() {
+  const selectEl = document.getElementById('presetTanaman');
+  let saved = null;
+  try {
+    saved = localStorage.getItem('presetTanaman');
+  } catch (e) {}
+
+  if (saved && selectEl) {
+    for (let i = 0; i < selectEl.options.length; i++) {
+      if (selectEl.options[i].value === saved) {
+        selectEl.selectedIndex = i;
+        presetDiubahUser = true;
+        break;
+      }
+    }
+  }
+
+  if (!selectEl || !selectEl.value) return;
+  const parts = selectEl.value.split(',');
+  const min = parseInt(parts[0], 10);
+  const max = parseInt(parts[1], 10);
+  if (!isNaN(min) && !isNaN(max)) {
+    if (min !== 30 || max !== 50) presetDiubahUser = true;
+    batasMin = min;
+    batasMax = max;
+  }
+}
+
 // =====================================================================
 // 5. INISIALISASI & POLLING
 // =====================================================================
 document.addEventListener('DOMContentLoaded', () => {
   buildMemoryBars();
   updateClock();
+  sinkronkanPresetDariDropdown();
+  terapkanKelembapanDanBatas(null);
+  setCsvDownloadState(false);
+  drawChart(historyPoints);
   fetchLiveStatus();
-  setTimeout(renderHistoryChart, 400); // Jeda 400 ms agar tidak membebani RAM ESP32 bersamaan dengan /api/live
+  setTimeout(() => renderHistoryChart(true), 400); // Jeda 400 ms agar tidak membebani RAM ESP32 bersamaan dengan /api/live
 
-  setInterval(fetchLiveStatus, 2000);        // real-time tiap 2 detik
-  setInterval(renderHistoryChart, 300000);   // grafik tiap 5 menit
+  setInterval(fetchLiveStatus, 2000);                    // real-time tiap 2 detik
+  setInterval(() => renderHistoryChart(false), 30000);   // cek pembaruan CSV tiap 30 detik (render ulang hanya saat ada log 5-menit baru)
   setInterval(updateClock, 15000);
 
   // Cegah klik pada tombol unduh CSV jika berkas belum tersedia
@@ -581,13 +750,16 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Sesuaikan ulang lebar kontainer grafik saat orientasi layar / ukuran viewport berubah
+  // Sesuaikan ulang ukuran grafik saat orientasi layar / ukuran viewport berubah
   let resizeTimer = null;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      aturLebarGrafik(jumlahLabelTerakhir);
-      if (chartInstance) chartInstance.resize();
+      if (chartInstance) {
+        chartInstance.options.scales.x.ticks.font.size = window.innerWidth <= 480 ? 10 : 11;
+        chartInstance.resize();
+        chartInstance.update('none');
+      }
     }, 150);
   });
 });
